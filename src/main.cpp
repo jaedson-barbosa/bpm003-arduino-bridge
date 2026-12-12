@@ -1,133 +1,206 @@
+#define ENABLE_MODBUS 1
+
 #include <Arduino.h>
 
-// put function declarations here:
-void set_forma(bool estado);
-void set_fc(uint8_t index);
-bool get_pistao_expand();
-bool get_pistao_retrai();
-bool get_pistola();
+int serial_putc(char c, FILE *) 
+{
+  Serial.write(c);
+  return c;
+} 
 
-static const uint8_t pino_forma = A3;
-static const uint8_t pinos_fc[4] = {A5, A4, A7, A6};
-
-static const uint8_t pino_pistao_expand = A0;
-static const uint8_t pino_pistao_retrai = A1;
-static const uint8_t pino_pistola = A2;
-
-enum Comando {
-  SemForma,
-  ComForma,
-  PosBase,
-  Pos1,
-  Pos2,
-  Pos3,
-  PosUnknown, // between base and 1
-  Unknown
-};
-
-Comando resolve_comando(String str) {
-  if (str == "sem forma") return Comando::SemForma;
-  if (str == "com forma") return Comando::ComForma;
-  if (str == "pos base") return Comando::PosBase;
-  if (str == "pos 1") return Comando::Pos1;
-  if (str == "pos 2") return Comando::Pos2;
-  if (str == "pos 3") return Comando::Pos3;
-  if (str == "pos unknown") return Comando::PosUnknown;
-  return Comando::Unknown;
+void printf_begin(void)
+{
+  fdevopen(&serial_putc, 0);
 }
 
-void setup_outputs() {
-  pinMode(pino_forma, OUTPUT);
-  for (uint8_t i = 0; i < 4; i++) pinMode(pinos_fc[i], OUTPUT);
-  set_forma(false);
-  set_fc(4);
+#if ENABLE_MODBUS
+// references:
+// https://github.com/andresarmento/modbus-arduino
+// https://github.com/vermut/arduino-ModbusSerial
+#include <Modbus.h>
+#include <ModbusSerial.h>
+#endif
+
+static const uint8_t COIL_MOLD_AVAILABLE = 100;
+static const uint8_t COIL_POS_SWITCH[4] = {101, 102, 103, 104};
+
+static const uint8_t ISTS_PISTON_EXPAND = 100;
+static const uint8_t ISTS_PISTON_RETRACT = 101;
+
+static const uint8_t HREG_PISTON_POSITION = 100;
+static const uint8_t HREG_MOLD_STOCK = 101;
+static const uint8_t HREG_LOOP_INTERVAL = 102;
+
+static const uint8_t out_pin_mold_available = A3;
+static const uint8_t out_pin_pos_switch[4] = {A5, A4, A7, A6};
+
+static const uint8_t in_piston_expand = A0;
+static const uint8_t in_piston_retract = A1;
+
+static const uint8_t INITIAL_MOLD_AVAILABLE_STOCK = 8;
+static int8_t piston_position = 0; // vary from 0 to 100
+static const int8_t pos_switch_positions[4] = {0, 33, 66, 100};
+
+
+void setup_inputs()
+{
+  pinMode(in_piston_expand, INPUT);
+  pinMode(in_piston_retract, INPUT);
 }
 
-void setup_inputs() {
-  pinMode(pino_pistao_expand, INPUT);
-  pinMode(pino_pistao_retrai, INPUT);
-  pinMode(pino_pistola, INPUT);
-}
-
-void setup() {
-  setup_outputs();
-  setup_inputs();
-}
-
-void processa_comando() {
-  String comando_str = Serial.readString();
-  Comando comando = resolve_comando(comando_str);
-  switch (comando)
-  {
-  case Comando::SemForma:
-    set_forma(false);
-    break;
-  case Comando::ComForma:
-    set_forma(true);
-    break;
-  case Comando::PosBase:
-    set_fc(0);
-    break;
-  case Comando::Pos1:
-    set_fc(1);
-    break;
-  case Comando::Pos2:
-    set_fc(2);
-    break;
-  case Comando::Pos3:
-    set_fc(3);
-    break;
-  case Comando::PosUnknown:
-    set_fc(4);
-    break;
-  default:
-    Serial.println("comando desconhecido");
-    break;
-  }
-}
-
-#define N_INPUTS 3
-
-static const char* inputs[N_INPUTS] = { "pistao expande", "pistao retrai", "pistola" };
-
-void notify_input_change(uint8_t input_index, bool state) {
-  Serial.print(inputs[input_index]);
-  Serial.println(state ? "on" : "off");
-}
-
-void monitora_inputs() {
-  static bool last_inputs[N_INPUTS] = {false};
-  bool inputs[N_INPUTS] = {get_pistao_expand(), get_pistao_retrai(), get_pistola()};
-  for (uint8_t i = 0; i < N_INPUTS; i++) {
-    if (inputs[i] != last_inputs[i]) {
-      notify_input_change(i, inputs[i]);
-      last_inputs[i] = inputs[i];
-    }
-  }
-}
-
-void loop() {
-  processa_comando();
-  monitora_inputs();
-}
-
-void set_forma(bool estado) {
-  digitalWrite(A3, !estado);
-}
-
-void set_fc(uint8_t index) {
+void setup_outputs()
+{
+  pinMode(out_pin_mold_available, OUTPUT);
   for (uint8_t i = 0; i < 4; i++)
-    digitalWrite(pinos_fc[i], i == index);
+    pinMode(out_pin_pos_switch[i], OUTPUT);
 }
 
-bool get_pistao_expand() {
-  return digitalRead(pino_pistao_expand);
+#if ENABLE_MODBUS
+
+ModbusSerial mb;
+
+void setup_modbus()
+{
+  mb.config(&Serial, 115200, SERIAL_8N1);
+  mb.setSlaveId(10);
+  mb.addCoil(COIL_MOLD_AVAILABLE);
+  for (uint8_t i = 0; i < 4; i++)
+    mb.addCoil(COIL_POS_SWITCH[i]);
+  mb.addIsts(ISTS_PISTON_EXPAND);
+  mb.addIsts(ISTS_PISTON_RETRACT);
+  mb.addHreg(HREG_PISTON_POSITION);
+  mb.addHreg(HREG_MOLD_STOCK, INITIAL_MOLD_AVAILABLE_STOCK);
+  mb.addHreg(HREG_LOOP_INTERVAL);
 }
 
-bool get_pistao_retrai() {
-  return digitalRead(pino_pistao_retrai);
+#endif
+
+void setup()
+{
+  Serial.begin(115200);
+  printf_begin();
+  setup_inputs();
+  setup_outputs();
+#if ENABLE_MODBUS
+  setup_modbus();
+#endif
 }
 
-bool get_pistola() {
-  return digitalRead(pino_pistola);
+void update_piston_position(bool expand, bool retract);
+void update_mold_available_stock();
+void update_mold_available_outputs();
+void update_pos_switch_outputs();
+#if ENABLE_MODBUS
+void update_modbus_ios();
+#else
+void print_state();
+#endif
+
+bool piston_expand_state = false;
+bool piston_retract_state = false;
+
+void loop()
+{
+  piston_expand_state = digitalRead(in_piston_expand);
+  piston_retract_state = digitalRead(in_piston_retract);
+  update_piston_position(piston_expand_state, piston_retract_state);
+  update_mold_available_stock();
+  update_mold_available_outputs();
+  update_pos_switch_outputs();
+#if ENABLE_MODBUS
+  update_modbus_ios();
+#else
+  print_state();
+#endif
 }
+
+// pace defined in ms/cm - millisecond per centimer
+const uint8_t piston_expand_pace = 100;
+const uint8_t piston_retract_pace = 50;
+
+void update_piston_position(bool expand, bool retract)
+{
+  static unsigned long last_time = 0;
+  unsigned long time = millis();
+  uint8_t delta_t = time - last_time;
+  if (expand && piston_position >= 100 || retract && piston_position <= 0 || (expand == retract))
+  {
+  }
+  else if (expand && delta_t >= piston_expand_pace)
+  {
+    piston_position++;
+    last_time = time;
+  }
+  else if (retract && delta_t >= piston_retract_pace)
+  {
+    piston_position--;
+    last_time = time;
+  }
+}
+
+// remove one mold from stock after each piston cycle
+void update_mold_available_stock()
+{
+  static bool has_piston_expanded = false;
+  uint8_t mold_available_stock = mb.Hreg(HREG_MOLD_STOCK);
+  if (!mold_available_stock)
+    return;
+
+  if (has_piston_expanded && piston_position == 0)
+  {
+    has_piston_expanded = false;
+    mb.Hreg(HREG_MOLD_STOCK, mold_available_stock - 1);
+  }
+  else if (piston_position >= 20)
+  {
+    has_piston_expanded = true;
+  }
+}
+
+static bool mold_available_state = false;
+static bool pos_switch_state[4] = {0};
+
+void update_mold_available_outputs()
+{
+  mold_available_state = mb.Hreg(HREG_MOLD_STOCK) > 0;
+  digitalWrite(out_pin_mold_available, mold_available_state);
+}
+
+void update_pos_switch_outputs()
+{
+  for (uint8_t i = 0; i < 4; i++)
+  {
+    pos_switch_state[i] = abs(piston_position - pos_switch_positions[i]) < 15;
+    digitalWrite(out_pin_pos_switch[i], pos_switch_state[i]);
+  }
+}
+
+#if ENABLE_MODBUS
+
+void update_modbus_ios()
+{
+  static unsigned long last_time = millis();
+  unsigned long now = millis();
+  mb.task();
+  mb.Coil(COIL_MOLD_AVAILABLE, mold_available_state);
+  for (uint8_t i = 0; i < 4; i++)
+    mb.Coil(COIL_POS_SWITCH[i], pos_switch_state[i]);
+  mb.Ists(ISTS_PISTON_EXPAND, piston_expand_state);
+  mb.Ists(ISTS_PISTON_RETRACT, piston_retract_state);
+  mb.Hreg(HREG_PISTON_POSITION, piston_position);
+  mb.Hreg(HREG_LOOP_INTERVAL, now - last_time);
+  last_time = now;
+}
+
+#else
+
+void print_state()
+{
+  printf("%u %u %u %u %u %u %u\n",
+         piston_expand_state, piston_retract_state,
+         mold_available_state, pos_switch_state[0],
+         pos_switch_state[1], pos_switch_state[2],
+         pos_switch_state[3], pos_switch_state[4]);
+}
+
+#endif
